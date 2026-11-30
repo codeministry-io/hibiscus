@@ -12,7 +12,7 @@
 # Token: a GITHUB_TOKEN may not push commits that change .github/workflows/, and a push made with it starts no
 # workflow (no image build after a sync). The secret UPSTREAM_SYNC_TOKEN (fine-grained PAT of codeministry for the
 # forks: Contents and Workflows read/write) does both; without it the run fails exactly when upstream touched a
-# workflow.
+# workflow. The checkout keeps no credentials; each push names the token itself.
 name: codeministry upstream sync
 
 on:
@@ -48,9 +48,11 @@ jobs:
         with:
           ref: cm
           fetch-depth: 0
-          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Fast-forward the mirror
+        env:
+          PUSH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
         run: |
           git fetch --quiet --no-tags "$UPSTREAM_REPO" "$MIRROR"
           UPSTREAM=$(git rev-parse FETCH_HEAD)
@@ -59,12 +61,14 @@ jobs:
             echo "::error::$MIRROR has commits upstream does not have; it must stay a plain mirror. Nothing pushed."
             exit 1
           fi
-          git push --quiet origin "$UPSTREAM:refs/heads/$MIRROR"
+          git push --quiet "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$UPSTREAM:refs/heads/$MIRROR"
           echo "UPSTREAM=$UPSTREAM" >> "$GITHUB_ENV"
           echo "- $MIRROR: upstream \`${UPSTREAM:0:7}\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Merge upstream into cm
         id: merge
+        env:
+          PUSH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
         run: |
           git config user.name "codeministry upstream sync"
           git config user.email "upstream-sync@users.noreply.github.com"
@@ -85,7 +89,7 @@ jobs:
             exit 1
           fi
           # A plain push, never forced: if cm moved since the checkout, the push fails and the next run retries.
-          git push --quiet origin HEAD:cm
+          git push --quiet "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:cm
           echo "- merged upstream \`${UPSTREAM:0:7}\` into cm" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report the conflict
