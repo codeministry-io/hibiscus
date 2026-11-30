@@ -1,0 +1,118 @@
+# codeministry fork only: keeps the fork in step with willuhn/hibiscus, every day and on demand.
+#
+#   master  an unchanged mirror of upstream's master, fast-forwarded only; if it ever diverges the run fails
+#   cm          the fork's integration branch (default branch): upstream's master is merged into it with a merge
+#               commit, never rebased and never force-pushed, so the fork's commits and what was built from them keep
+#               their history
+#
+# On a merge conflict the run pushes nothing to cm, fails, and opens one issue (label upstream-sync) naming the
+# conflicting files; resolve it locally on a branch off cm and merge that by pull request.
+# Never use GitHub's "Sync fork" button: it hides what was merged and when.
+#
+# Token: a GITHUB_TOKEN may not push commits that change .github/workflows/, and a push made with it starts no
+# workflow (no image build after a sync). The secret UPSTREAM_SYNC_TOKEN (fine-grained PAT of codeministry for the
+# forks: Contents and Workflows read/write) does both; without it the run fails exactly when upstream touched a
+# workflow. The checkout keeps no credentials; each push names the token itself.
+name: codeministry upstream sync
+
+on:
+  schedule:
+    - cron: "47 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/willuhn/hibiscus.git
+  MIRROR: master
+  BASE: cm
+  LABEL: upstream-sync
+  ASSIGNEE: codeministry
+
+jobs:
+  sync:
+    if: github.repository == 'codeministry-io/hibiscus'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write # report a merge conflict
+    steps:
+      - name: Checkout cm
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: cm
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fast-forward the mirror
+        env:
+          PUSH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+        run: |
+          git fetch --quiet --no-tags "$UPSTREAM_REPO" "$MIRROR"
+          UPSTREAM=$(git rev-parse FETCH_HEAD)
+          git fetch --quiet origin "$MIRROR"
+          if ! git merge-base --is-ancestor "origin/$MIRROR" "$UPSTREAM"; then
+            echo "::error::$MIRROR has commits upstream does not have; it must stay a plain mirror. Nothing pushed."
+            exit 1
+          fi
+          git push --quiet "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$UPSTREAM:refs/heads/$MIRROR"
+          echo "UPSTREAM=$UPSTREAM" >> "$GITHUB_ENV"
+          echo "- $MIRROR: upstream \`${UPSTREAM:0:7}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Merge upstream into cm
+        id: merge
+        env:
+          PUSH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+        run: |
+          git config user.name "codeministry upstream sync"
+          git config user.email "upstream-sync@users.noreply.github.com"
+          if git merge-base --is-ancestor "$UPSTREAM" HEAD; then
+            echo "- cm already contains upstream \`${UPSTREAM:0:7}\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! git merge --no-ff --no-edit -m "Merge upstream $MIRROR ${UPSTREAM:0:7}" "$UPSTREAM"; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            git merge --abort
+            {
+              echo "upstream=${UPSTREAM:0:7}"
+              echo 'conflicts<<EOF'
+              echo "$conflicts"
+              echo 'EOF'
+            } >> "$GITHUB_OUTPUT"
+            echo "::error::Merging upstream ${UPSTREAM:0:7} into cm conflicts in: $(tr '\n' ' ' <<< "$conflicts")"
+            exit 1
+          fi
+          # A plain push, never forced: if cm moved since the checkout, the push fails and the next run retries.
+          git push --quiet "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:cm
+          echo "- merged upstream \`${UPSTREAM:0:7}\` into cm" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report the conflict
+        if: failure() && steps.merge.outputs.conflicts != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: ${{ steps.merge.outputs.upstream }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+        run: |
+          if gh issue list --repo "$GITHUB_REPOSITORY" --label "$LABEL" --state open --json number --jq '.[].number' \
+            | grep -q .; then
+            echo "an open upstream-sync issue already reports a conflict"
+            exit 0
+          fi
+          body=$(
+            echo "Merging upstream \`$MIRROR\` (\`$UPSTREAM\`) into \`cm\` conflicts in:"
+            echo
+            while IFS= read -r file; do echo "- \`$file\`"; done <<< "$CONFLICTS"
+            echo
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "Nothing was pushed to \`cm\`. Merge \`$MIRROR\` into a branch off \`cm\`, resolve the conflicts and"
+            echo "merge it by pull request, then close this issue. Until then every run fails without a new issue."
+          )
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream sync: conflict merging $MIRROR into cm" \
+            --body "$body" --label "$LABEL" --assignee "$ASSIGNEE"
