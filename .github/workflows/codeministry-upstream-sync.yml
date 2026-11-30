@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     permissions:
-      contents: read
+      contents: write # push the mirror and cm when no UPSTREAM_SYNC_TOKEN is set
       issues: write # report a merge conflict
     steps:
       - name: Checkout cm
@@ -61,7 +61,10 @@ jobs:
             echo "::error::$MIRROR has commits upstream does not have; it must stay a plain mirror. Nothing pushed."
             exit 1
           fi
-          git push --quiet "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$UPSTREAM:refs/heads/$MIRROR"
+          if [[ $(git rev-parse "origin/$MIRROR") != "$UPSTREAM" ]]; then
+            git push --quiet "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+              "$UPSTREAM:refs/heads/$MIRROR"
+          fi
           echo "UPSTREAM=$UPSTREAM" >> "$GITHUB_ENV"
           echo "- $MIRROR: upstream \`${UPSTREAM:0:7}\`" >> "$GITHUB_STEP_SUMMARY"
 
